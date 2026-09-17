@@ -2,15 +2,15 @@
 # $FreeBSD: head/lib/libc/gen/Makefile.inc 214680 2010-11-02 17:00:56Z ed $
 
 # machine-independent gen sources
-.PATH: ${.CURDIR}/../libc/${MACHINE_ARCH}/gen ${.CURDIR}/../libc/gen
+.PATH: ${.CURDIR}/${MACHINE_ARCH}/gen ${.CURDIR}/gen
 
-CFLAGS+=-I${.CURDIR}/../libc/sysvipc
+CFLAGS+=-I${.CURDIR}/sysvipc
 CFLAGS+=-I${.CURDIR}/../../sys/crypto/chacha20
 
 CMAPS+=	${.CURDIR}/gen/Symbol.map
 
-SRCS+=  __errno_location.c _once_stub.c _pthread_stubs.c _rand48.c \
-	_spinlock_stub.c _thread_init.c \
+SRCS+=  __errno_location.c _atomic_lock.c _once_stub.c _rand48.c \
+	_thread_init.c \
 	alarm.c arc4random.c arc4random-compat.c arc4random_uniform.c \
 	assert.c basename.c \
 	clock.c clock_getcpuclockid.c closedir.c confstr.c creat.c \
@@ -32,7 +32,7 @@ SRCS+=  __errno_location.c _once_stub.c _pthread_stubs.c _rand48.c \
 	nlist.c nrand48.c ntp_gettime.c opendir.c \
 	pause.c pmadvise.c popen.c posix_spawn.c posixshm.c \
 	psignal.c pw_scan.c pwcache.c \
-	raise.c readdir.c readpassphrase.c rewinddir.c ovsbrk.c signbit.c \
+	readdir.c readpassphrase.c rewinddir.c ovsbrk.c signbit.c \
 	sysvipc.c sysvipc_shmget.c sysvipc_shmctl.c \
 	sysvipc_shmdt.c sysvipc_shmat.c\
 	scandir.c seed48.c seekdir.c sysvipc_semctl.c sysvipc_semget.c sysvipc_semop.c \
@@ -41,18 +41,14 @@ SRCS+=  __errno_location.c _once_stub.c _pthread_stubs.c _rand48.c \
 	siginterrupt.c siglist.c signal.c \
 	sigsetops.c sigwait.c sleep.c srand48.c \
 	stringlist.c strtofflags.c sysconf.c sysctl.c sysctlbyname.c \
-	sysctlnametomib.c syslog.c telldir.c termios.c time.c times.c \
-	ttyname.c ttyslot.c \
+	sysctlnametomib.c syslog.c \
+	telldir.c termios.c time.c times.c tls.c ttyname.c ttyslot.c \
 	ualarm.c ucontext.c ulimit.c uname.c unvis.c usleep.c utime.c \
 	utmp.c utmpx.c \
 	valloc.c vis.c wait.c wait3.c waitpid.c waitid.c wordexp.c
 
-.if ${LIB} != {c_rtld}
-SRCS+=	tls.c
-.endif
-
 # machine-dependent gen sources
-.include "${.CURDIR}/../libc/${MACHINE_ARCH}/gen/Makefile.inc"
+.include "${.CURDIR}/${MACHINE_ARCH}/gen/Makefile.inc"
 
 MAN+=	alarm.3 arc4random.3 clock.3 \
 	basename.3 \
