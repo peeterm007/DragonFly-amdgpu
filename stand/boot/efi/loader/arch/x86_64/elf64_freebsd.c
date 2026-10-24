@@ -33,6 +33,8 @@
 #include <sys/linker.h>
 #include <string.h>
 #include <machine/elf.h>
+#include <machine/cpufunc.h>
+#include <machine/specialreg.h>
 #include <stand.h>
 
 #include <efi.h>
@@ -96,6 +98,12 @@ elf64_exec(struct preloaded_file *fp)
 	char			buf[24];
 	int			revision;
 
+	/* CR0.WP cannot be cleared while CR4.CET is set. */
+	if (rcr4() & CR4_CET) {
+		printf("EFI relocation does not support active CET\n");
+		return (ENOTSUP);
+	}
+
 	rsdp = efi_get_table(&acpi20_guid);
 	if (rsdp == NULL) {
 		rsdp = efi_get_table(&acpi_guid);
@@ -128,7 +136,7 @@ elf64_exec(struct preloaded_file *fp)
 	ehdr = (Elf_Ehdr *)&(md->md_data);
 
 	trampcode = (vm_offset_t)0x0000000040000000;
-	err = BS->AllocatePages(AllocateMaxAddress, EfiLoaderData, 1,
+	err = BS->AllocatePages(AllocateMaxAddress, EfiLoaderCode, 1,
 	    (EFI_PHYSICAL_ADDRESS *)&trampcode);
 	bzero((void *)trampcode, EFI_PAGE_SIZE);
 	trampstack = trampcode + EFI_PAGE_SIZE - 8;

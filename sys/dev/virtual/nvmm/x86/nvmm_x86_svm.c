@@ -30,7 +30,7 @@
 #include "../nvmm_internal.h"
 #include "nvmm_x86_internal.h"
 
-void svm_vmrun(paddr_t, uint64_t *);
+void svm_vmrun(paddr_t, uint64_t *, void *);
 
 static inline void
 svm_clgi(void)
@@ -51,6 +51,7 @@ svm_stgi(void)
 
 #define MSR_CMPHALT		0xC0010055
 #define MSR_VM_HSAVE_PA		0xC0010117
+#define MSR_LS_CFG		0xC0011020
 #define MSR_IC_CFG		0xC0011021
 #define MSR_DE_CFG		0xC0011029
 
@@ -618,28 +619,6 @@ svm_vmcb_cache_default(struct vmcb *vmcb)
 	    VMCB_CTRL_VMCB_CLEAN_CET;
 }
 
-static void
-svm_vmcb_cache_update(struct vmcb *vmcb, uint64_t flags)
-{
-	if (flags & NVMM_X64_STATE_SEGS) {
-		vmcb->ctrl.vmcb_clean &=
-		    ~(VMCB_CTRL_VMCB_CLEAN_SEG | VMCB_CTRL_VMCB_CLEAN_DT);
-	}
-	if (flags & NVMM_X64_STATE_CRS) {
-		vmcb->ctrl.vmcb_clean &=
-		    ~(VMCB_CTRL_VMCB_CLEAN_CR | VMCB_CTRL_VMCB_CLEAN_CR2 |
-		      VMCB_CTRL_VMCB_CLEAN_TPR);
-	}
-	if (flags & NVMM_X64_STATE_DRS) {
-		vmcb->ctrl.vmcb_clean &= ~VMCB_CTRL_VMCB_CLEAN_DR;
-	}
-	if (flags & NVMM_X64_STATE_MSRS) {
-		/* CR for EFER, NP for PAT. */
-		vmcb->ctrl.vmcb_clean &=
-		    ~(VMCB_CTRL_VMCB_CLEAN_CR | VMCB_CTRL_VMCB_CLEAN_NP);
-	}
-}
-
 static inline void
 svm_vmcb_cache_flush(struct vmcb *vmcb, uint64_t flags)
 {
@@ -737,7 +716,7 @@ svm_vcpu_inject(struct nvmm_cpu *vcpu)
 	u_int evtype;
 	uint8_t vector;
 	uint64_t error;
-	int type = 0, err = 0;
+	int type = 0, has_error = 0;
 
 	evtype = comm->event.type;
 	vector = comm->event.vector;
@@ -754,7 +733,9 @@ svm_vcpu_inject(struct nvmm_cpu *vcpu)
 		if (svm_excp_has_rf(vector)) {
 			vmcb->state.rflags |= PSL_RF;
 		}
-		err = svm_excp_has_error(vector);
+		if ((vmcb->state.cr0 & CR0_PE) != 0) {
+			has_error = svm_excp_has_error(vector);
+		}
 		break;
 	case NVMM_VCPU_EVENT_INTR:
 		type = SVM_EVENT_TYPE_HW_INT;
@@ -762,7 +743,6 @@ svm_vcpu_inject(struct nvmm_cpu *vcpu)
 			type = SVM_EVENT_TYPE_NMI;
 			svm_event_waitexit_enable(vcpu, true);
 		}
-		err = 0;
 		break;
 	default:
 		return EINVAL;
@@ -771,7 +751,7 @@ svm_vcpu_inject(struct nvmm_cpu *vcpu)
 	vmcb->ctrl.eventinj =
 	    __SHIFTIN((uint64_t)vector, VMCB_CTRL_EVENTINJ_VECTOR) |
 	    __SHIFTIN((uint64_t)type, VMCB_CTRL_EVENTINJ_TYPE) |
-	    __SHIFTIN((uint64_t)err, VMCB_CTRL_EVENTINJ_EV) |
+	    __SHIFTIN((uint64_t)has_error, VMCB_CTRL_EVENTINJ_EV) |
 	    __SHIFTIN((uint64_t)1, VMCB_CTRL_EVENTINJ_V) |
 	    __SHIFTIN((uint64_t)error, VMCB_CTRL_EVENTINJ_ERRORCODE);
 
@@ -855,6 +835,7 @@ svm_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 {
 	struct svm_cpudata *cpudata = vcpu->cpudata;
 	unsigned int nvcpus;
+	uint32_t clevel;
 	uint64_t cr4;
 
 	if (eax < 0x40000000) {
@@ -1043,8 +1024,31 @@ svm_inkernel_handle_cpuid(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
 		break;
 	case 0x8000001D: /* Cache Topology Information */
+		nvcpus = os_atomic_load_uint(&mach->ncpus);
+		clevel = __SHIFTOUT(cpudata->vmcb->state.rax,
+		    CPUID_8_1D_EAX_CacheLevel);
+
+		cpudata->vmcb->state.rax &= ~CPUID_8_1D_EAX_NumSharingCache;
+		if (clevel >= 3) {
+			/* L3 and above: all CPUs. */
+			cpudata->vmcb->state.rax |=
+			    __SHIFTIN(nvcpus - 1, CPUID_8_1D_EAX_NumSharingCache);
+		} else {
+			/* L2 and below: one LP per CPU. */
+			cpudata->vmcb->state.rax |=
+			    __SHIFTIN(0, CPUID_8_1D_EAX_NumSharingCache);
+		}
+		break;
 	case 0x8000001E: /* Processor Topology Information */
-		break; /* TODO? */
+		cpudata->vmcb->state.rax = vcpu->cpuid;
+		cpudata->gprs[NVMM_X64_GPR_RBX] =
+		    __SHIFTIN(vcpu->cpuid, CPUID_8_1E_EBX_ComputeUnitId) |
+		    __SHIFTIN(0, CPUID_8_1E_EBX_ThreadsPerCU);
+		cpudata->gprs[NVMM_X64_GPR_RCX] =
+		    __SHIFTIN(0, CPUID_8_1E_ECX_NodeId) |
+		    __SHIFTIN(0, CPUID_8_1E_ECX_NodesPerProc);
+		cpudata->gprs[NVMM_X64_GPR_RDX] = 0;
+		break;
 	case 0x8000001F: /* Encrypted Memory Capabilities */
 		cpudata->vmcb->state.rax = 0;
 		cpudata->gprs[NVMM_X64_GPR_RBX] = 0;
@@ -1308,10 +1312,11 @@ svm_exit_io(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 }
 
 static const uint64_t msr_ignore_list[] = {
+	MSR_UCODE_AMD_PATCHLEVEL,
 	MSR_CMPHALT,
-	MSR_DE_CFG,
+	MSR_LS_CFG,
 	MSR_IC_CFG,
-	MSR_UCODE_AMD_PATCHLEVEL
+	MSR_DE_CFG
 };
 
 static bool
@@ -1648,12 +1653,31 @@ svm_htlb_flush_ack(struct svm_cpudata *cpudata, uint64_t machgen)
 static inline void
 svm_exit_evt(struct svm_cpudata *cpudata, struct vmcb *vmcb)
 {
+	uint64_t exitintinfo = vmcb->ctrl.exitintinfo;
+
 	cpudata->evt_pending = false;
 
-	if (__predict_false(vmcb->ctrl.exitintinfo & VMCB_CTRL_EXITINTINFO_V)) {
-		vmcb->ctrl.eventinj = vmcb->ctrl.exitintinfo;
-		cpudata->evt_pending = true;
+	if (__predict_true(!(exitintinfo & VMCB_CTRL_EXITINTINFO_V))) {
+		return;
 	}
+
+	/*
+	 * Pathological case: if a VMEXIT occurs while delivering a software
+	 * interrupt, the hardware may leave nrip=0, making the event unsafe
+	 * to reinject.
+	 *
+	 * In practice NVMM doesn't allow software interrupts to be injected,
+	 * so it must have originated from the guest executing an INT
+	 * instruction. Ignore the event, and let the guest re-execute that
+	 * instruction on the next entry.
+	 */
+	if (__SHIFTOUT(exitintinfo, VMCB_CTRL_EXITINTINFO_TYPE) ==
+	    SVM_EVENT_TYPE_SW_INT && vmcb->ctrl.nrip == 0) {
+		return;
+	}
+
+	vmcb->ctrl.eventinj = exitintinfo;
+	cpudata->evt_pending = true;
 }
 
 static int
@@ -1664,6 +1688,7 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	struct svm_cpudata *cpudata = vcpu->cpudata;
 	struct vmcb *vmcb = cpudata->vmcb;
 	uint64_t machgen;
+	void *hgdt;
 	int hcpu;
 	int error = 0;
 
@@ -1677,7 +1702,9 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 #endif
 
 	os_preempt_disable();
+
 	hcpu = os_curcpu_number();
+	hgdt = os_curcpu_gdt();
 
 	svm_gtlb_catchup(vcpu, hcpu);
 	svm_htlb_catchup(vcpu, hcpu);
@@ -1714,7 +1741,6 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		}
 
 		svm_clgi();
-		svm_vcpu_guest_fpu_enter(vcpu);
 		machgen = svm_htlb_flush(mach, cpudata);
 
 #ifdef __DragonFly__
@@ -1730,7 +1756,6 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		 */
 		if (__predict_false(mycpu->gd_reqflags & RQF_HVM_MASK)) {
 			/* No hTLB flush ack, because it's not executed. */
-			svm_vcpu_guest_fpu_leave(vcpu);
 			svm_stgi();
 			exit->reason = NVMM_VCPU_EXIT_NONE;
 			error = ERESTART;
@@ -1744,7 +1769,6 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		 */
 		if (__predict_false(svm_vcpu_event_commit(vcpu) != 0)) {
 			/* No hTLB flush ack, because it's not executed. */
-			svm_vcpu_guest_fpu_leave(vcpu);
 			svm_stgi();
 			exit->reason = NVMM_VCPU_EXIT_NONE;
 			error = EINVAL;
@@ -1752,7 +1776,8 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		}
 #endif
 
-		svm_vmrun(cpudata->vmcb_pa, cpudata->gprs);
+		svm_vcpu_guest_fpu_enter(vcpu);
+		svm_vmrun(cpudata->vmcb_pa, cpudata->gprs, hgdt);
 		svm_htlb_flush_ack(cpudata, machgen);
 		svm_vcpu_guest_fpu_leave(vcpu);
 		svm_stgi();
@@ -2010,6 +2035,9 @@ svm_vcpu_setstate(struct nvmm_cpu *vcpu)
 		    &vmcb->state.tr);
 
 		vmcb->state.cpl = state->segs[NVMM_X64_SEG_SS].attrib.dpl;
+
+		svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_SEG |
+		                           VMCB_CTRL_VMCB_CLEAN_DT);
 	}
 
 	CTASSERT(sizeof(cpudata->gprs) == sizeof(state->gprs));
@@ -2041,6 +2069,10 @@ svm_vcpu_setstate(struct nvmm_cpu *vcpu)
 			cpudata->gxcr0 &= svm_xcr0_mask;
 			cpudata->gxcr0 |= XCR0_X87;
 		}
+
+		svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_CR |
+		                           VMCB_CTRL_VMCB_CLEAN_CR2 |
+		                           VMCB_CTRL_VMCB_CLEAN_TPR);
 	}
 
 	CTASSERT(sizeof(cpudata->drs) == sizeof(state->drs));
@@ -2049,6 +2081,8 @@ svm_vcpu_setstate(struct nvmm_cpu *vcpu)
 
 		vmcb->state.dr6 = state->drs[NVMM_X64_DR_DR6];
 		vmcb->state.dr7 = state->drs[NVMM_X64_DR_DR7];
+
+		svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_DR);
 	}
 
 	if (flags & NVMM_X64_STATE_MSRS) {
@@ -2084,6 +2118,10 @@ svm_vcpu_setstate(struct nvmm_cpu *vcpu)
 			    state->msrs[NVMM_X64_MSR_TSC] - rdtsc();
 			cpudata->gtsc_want_update = true;
 		}
+
+		/* CR for EFER, NP for PAT. */
+		svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_CR |
+		                           VMCB_CTRL_VMCB_CLEAN_NP);
 	}
 
 	if (flags & NVMM_X64_STATE_INTR) {
@@ -2119,8 +2157,6 @@ svm_vcpu_setstate(struct nvmm_cpu *vcpu)
 			cpudata->gxsave.xstate_bv = svm_xcr0_mask;
 		}
 	}
-
-	svm_vmcb_cache_update(vmcb, flags);
 
 	comm->state_wanted = 0;
 	comm->state_cached |= flags;

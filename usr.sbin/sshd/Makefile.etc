@@ -1,4 +1,5 @@
-.PATH: ${.CURDIR}/../../crypto/openssh
+LIBSSH_RELDIR=	../../lib/libssh
+.include "${LIBSSH_RELDIR}/Makefile.common"
 
 FILES=		sshd_config
 FILESDIR=	/etc/ssh
@@ -6,12 +7,11 @@ FILESMODE=	644
 FILESOWN=	${BINOWN}
 FILESGRP=	${BINGRP}
 
-# Make sure sshd_config disables PasswordAuthentication
-#
-beforeinstall:
-	@if [ "`(cat ${.CURDIR}/../../crypto/openssh/sshd_config | sort | uniq; cat ${.CURDIR}/sshd_config_expect) | sort | uniq -d | wc -l`" != "`cat ${.CURDIR}/sshd_config_expect | wc -l`" ]; then \
-		echo "crypto sshd_config missing expected directives"; \
-		exit 1;	\
-	fi
+# Explicitly disable PasswordAuthentication
+sshd_config: ${OPENSSHDIR}/sshd_config
+	sed -E -e 's|^#?PasswordAuthentication.*$$|PasswordAuthentication no|' \
+	    ${.ALLSRC} > ${.TARGET}
+
+CLEANFILES+=	sshd_config
 
 .include <bsd.prog.mk>

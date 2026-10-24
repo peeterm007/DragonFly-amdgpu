@@ -3,6 +3,8 @@
 
 PROG=		rescue
 
+BINDIR=		/rescue
+
 SCRIPTS=	dowpa \
 		${.CURDIR}/../../sbin/dhclient/dhclient-script
 
@@ -91,6 +93,7 @@ CRUNCH_PROGS_usr.bin=	\
 	scp		\
 	sdiff		\
 	sed		\
+	sftp		\
 	sort		\
 	ssh		\
 	stat		\
@@ -254,39 +257,46 @@ SCRIPTS+= \
 	${CRUNCH_PATH_grep}/grep/egrep/egrep \
 	${CRUNCH_PATH_grep}/grep/fgrep/fgrep
 
-# Internal libraries
-#
-# NOTE: Link libprivate_ssh.a as an internal library to scp/ssh to avoid
-# the tilde_expand() symbol conflict with libprivate_edit.a.
+# Per-program internal libraries
 #
 CRUNCH_INTLIB_grep=		libgreputils.a
 CRUNCH_SRCDIR_libgreputils.a=	${CRUNCH_PATH_grep}/grep/libgreputils
-CRUNCH_INTLIB_scp=		libprivate_ssh.a
-CRUNCH_INTLIB_ssh=		libprivate_ssh.a
-CRUNCH_SRCDIR_libprivate_ssh.a=	${.CURDIR}/../../lib/libssh
 CRUNCH_INTLIB_telnet=		libtelnet.a
 CRUNCH_SRCDIR_libtelnet.a=	${.CURDIR}/../../lib/libtelnet
+CRUNCH_INTLIB_scp=		libssh.a
+CRUNCH_INTLIB_sftp=		libssh.a
+CRUNCH_INTLIB_ssh=		libssh.a
+CRUNCH_SRCDIR_libssh.a=		${.CURDIR}/../../lib/libssh
+
+# Per-program system libraries
+#
+# NOTE: Separately link ${LIBDM} for cryptsetup/tcplay to avoid symbols
+# being hidden by libdevmapper.
+#
+CRUNCH_LIB_cryptsetup=		${LIBDM}
+CRUNCH_LIB_tcplay=		${LIBDM}
+CRUNCH_LIB_ssh=			${LIBLDNS}
+CRUNCH_LIB_camcontrol=		${LIBCAM}
+CRUNCH_LIB_fetch=		${LIBFETCH}
+CRUNCH_LIB_hammer=		${LIBHAMMER}
+CRUNCH_LIB_hammer2=		${LIBDMSG}
+CRUNCH_LIB_ifconfig=		${LIBBSDXML}
+CRUNCH_LIB_lvm=			${LIBLVM} ${LIBDEVATTR}
+CRUNCH_LIB_vinum=		${LIBDEVSTAT}
+CRUNCH_LIB_wpa_supplicant=	${LIBPCAP}
 
 # System libraries
 #
-CRUNCH_LIBS+= -llvm -ldevmapper -ldevattr  # lvm
-CRUNCH_LIBS+= -ldm -lprop  # cryptsetup, lvm, tcplay
-CRUNCH_LIBS+= -ldevstat  # vinum
-CRUNCH_LIBS+= -lbsdxml  # ifconfig
-CRUNCH_LIBS+= -lcam # camcontrol
+CRUNCH_LIBS+= -ldevmapper  # dmsetup, lvm
+CRUNCH_LIBS+= -lprop  # cryptsetup, dmsetup, lvm, tcplay
 CRUNCH_LIBS+= -lsbuf  # camcontrol, ifconfig
 CRUNCH_LIBS+= -lkiconv  # mount_{cd9660,msdos,ntfs}
-CRUNCH_LIBS+= -lpcap  # wpa_supplicant
-CRUNCH_LIBS+= -ldmsg  # hammer2
-CRUNCH_LIBS+= -lhammer  # hammer
-CRUNCH_LIBS+= -lfetch  # fetch
 CRUNCH_LIBS+= -larchive  # cpio, tar
 CRUNCH_LIBS+= -llzma  # cpio, tar, xz
 CRUNCH_LIBS+= -lbz2  # bzip2, cpio, tar
 CRUNCH_LIBS+= -lkvm  # ccdconfig, dmesg, pkill, ps
 CRUNCH_LIBS+= -lcrypt  # pw, telnet
 CRUNCH_LIBS+= -lprivate_ssl  # fetch, wpa_supplicant
-CRUNCH_LIBS+= -lprivate_ldns  # ssh (must go before libcrypto)
 CRUNCH_LIBS+= -lprivate_crypto # cpio, hammer2, md5, ping6, tar
 CRUNCH_LIBS+= -lprivate_edit  # bc, sh, vinum
 #CRUNCH_LIBS+= -lprivate_ncurses  # bc, less, ls, telnet, tput, vinum (=> ncursesw)

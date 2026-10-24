@@ -53,28 +53,42 @@ static FILE *fp;
 static int readonly = 0;
 static struct utmpx ut;
 static char utfile[MAXPATHLEN] = _PATH_UTMPX;
-
-static struct utmpx *utmp_update(const struct utmpx *);
-
 static const char vers[] = "utmpx-2.00";
 static utx_db_t dbtype = UTX_DB_UTMPX;
-DB *lastlogx_db = NULL;
+static DB *lastlogx_db = NULL;
+static int lastlogx_first = 1;
+
+static struct utmpx *utmp_update(const struct utmpx *);
 
 void past_getutmp(void *, void *);
 void past_getutmpx(void *, void *);
 
 static int
-_open_db(const char *fname)
+_open_db(const char *fname, utx_db_t type)
 {
 	struct stat st;
+	DB *db;
 
-	if ((fp = fopen(fname, "re+")) == NULL)
+	if (type == UTX_DB_LASTLOGX) {
+		db = dbopen(fname, O_RDONLY|O_SHLOCK|O_CLOEXEC,
+		    0, DB_HASH, NULL);
+		if (db == NULL)
+			return -1;
+
+		lastlogx_db = db;
+		lastlogx_first = 1;
+		dbtype = type;
+		return 0;
+	}
+
+	if ((fp = fopen(fname, "re+")) == NULL) {
 		if ((fp = fopen(fname, "we+")) == NULL) {
 			if ((fp = fopen(fname, "re")) == NULL)
 				goto fail;
 			else
 				readonly = 1;
 		}
+	}
 
 	/* get file size in order to check if new file */
 	if (_fstat(fileno(fp), &st) == -1)
@@ -82,9 +96,9 @@ _open_db(const char *fname)
 
 	if (st.st_size == 0) {
 		/* new file, add signature record */
-		(void)memset(&ut, 0, sizeof(ut));
+		memset(&ut, 0, sizeof(ut));
 		ut.ut_type = SIGNATURE;
-		(void)memcpy(ut.ut_user, vers, sizeof(vers));
+		memcpy(ut.ut_user, vers, sizeof(vers));
 		if (fwrite(&ut, sizeof(ut), 1, fp) != 1)
 			goto failclose;
 	} else {
@@ -98,12 +112,48 @@ _open_db(const char *fname)
 		}
 	}
 
+	dbtype = type;
 	return 0;
 failclose:
-	(void)fclose(fp);
+	fclose(fp);
 fail:
-	(void)memset(&ut, 0, sizeof(ut));
+	memset(&ut, 0, sizeof(ut));
 	return -1;
+}
+
+static void
+_close_db(void)
+{
+	if (fp != NULL) {
+		fclose(fp);
+		fp = NULL;
+		readonly = 0;
+	}
+	if (lastlogx_db != NULL) {
+		(lastlogx_db->close)(lastlogx_db);
+		lastlogx_db = NULL;
+		lastlogx_first = 1;
+	}
+	dbtype = UTX_DB_UTMPX;
+}
+
+/*
+ * Convert a lastlogx record to the utmpx form returned by getutxent() and
+ * getutxuser().
+ */
+static struct utmpx *
+lastlogx_to_utmpx(const struct lastlogx *ll, const struct passwd *pw)
+{
+	memset(&ut, 0, sizeof(ut));
+	ut.ut_type = USER_PROCESS;
+	ut.ut_tv = ll->ll_tv;
+	ut.ut_ss = ll->ll_ss;
+	strlcpy(ut.ut_line, ll->ll_line, sizeof(ut.ut_line));
+	strlcpy(ut.ut_host, ll->ll_host, sizeof(ut.ut_host));
+	if (pw != NULL)
+		strlcpy(ut.ut_user, pw->pw_name, sizeof(ut.ut_user));
+
+	return &ut;
 }
 
 int
@@ -120,49 +170,67 @@ setutxdb(utx_db_t db_type, const char *fname)
 			fname = _PATH_WTMPX;
 		break;
 
+	case UTX_DB_LASTLOGX:
+		if (fname == NULL)
+			fname = _PATH_LASTLOGX;
+		break;
+
 	default:
 		errno = EINVAL;
 		return -1;
 	}
 
-	/* A previous db file is still open */
-	if (fp != NULL) {
-		fclose(fp);
-		fp = NULL;
-	}
-	if ((_open_db(fname)) == -1)
+	_close_db();
+	if ((_open_db(fname, db_type)) == -1)
 		return -1;
 
-	dbtype = db_type;
 	return 0;
 }
 
 void
 setutxent(void)
 {
-	(void)memset(&ut, 0, sizeof(ut));
+	memset(&ut, 0, sizeof(ut));
+	if (dbtype == UTX_DB_LASTLOGX) {
+		lastlogx_first = 1;
+		return;
+	}
 	if (fp == NULL)
 		return;
-	(void)fseeko(fp, (off_t)sizeof(ut), SEEK_SET);
+	fseeko(fp, (off_t)sizeof(ut), SEEK_SET);
 }
 
 void
 endutxent(void)
 {
-	(void)memset(&ut, 0, sizeof(ut));
-
-	if (fp != NULL) {
-		(void)fclose(fp);
-		fp = NULL;
-		readonly = 0;
-	}
+	memset(&ut, 0, sizeof(ut));
+	_close_db();
 }
 
 struct utmpx *
 getutxent(void)
 {
+	struct lastlogx ll;
+	DBT key, data;
+	uid_t uid;
+	int r;
+
+	if (dbtype == UTX_DB_LASTLOGX) {
+		if (lastlogx_db == NULL)
+			return NULL;
+		r = (lastlogx_db->seq)(lastlogx_db, &key, &data,
+		    lastlogx_first ? R_FIRST : R_NEXT);
+		lastlogx_first = 0;
+		if (r != 0 || key.size != sizeof(uid) ||
+		    data.size != sizeof(ll))
+			return NULL;
+		memcpy(&uid, key.data, sizeof(uid));
+		memcpy(&ll, data.data, sizeof(ll));
+		return lastlogx_to_utmpx(&ll, getpwuid(uid));
+	}
+
 	if (fp == NULL) {
-		if ((_open_db(utfile)) == -1)
+		if ((_open_db(utfile, dbtype)) == -1)
 			goto fail;
 	}
 
@@ -171,14 +239,13 @@ getutxent(void)
 
 	return &ut;
 fail:
-	(void)memset(&ut, 0, sizeof(ut));
+	memset(&ut, 0, sizeof(ut));
 	return NULL;
 }
 
 struct utmpx *
 getutxid(const struct utmpx *utx)
 {
-
 	_DIAGASSERT(utx != NULL);
 
 	if (utx->ut_type == EMPTY)
@@ -224,7 +291,6 @@ getutxid(const struct utmpx *utx)
 struct utmpx *
 getutxline(const struct utmpx *utx)
 {
-
 	_DIAGASSERT(utx != NULL);
 
 	do {
@@ -247,7 +313,24 @@ getutxline(const struct utmpx *utx)
 struct utmpx *
 getutxuser(const char *user)
 {
-	_DIAGASSERT(utx != NULL);
+	struct lastlogx ll;
+	struct passwd *pw;
+	DBT key, data;
+
+	_DIAGASSERT(user != NULL);
+
+	if (dbtype == UTX_DB_LASTLOGX) {
+		if (lastlogx_db == NULL || (pw = getpwnam(user)) == NULL)
+			return NULL;
+		key.data = &pw->pw_uid;
+		key.size = sizeof(pw->pw_uid);
+		if ((lastlogx_db->get)(lastlogx_db, &key, &data, 0) != 0)
+			return NULL;
+		if (data.size != sizeof(ll))
+			return NULL;
+		memcpy(&ll, data.data, sizeof(ll));
+		return lastlogx_to_utmpx(&ll, pw);
+	}
 
 	do {
 		switch (ut.ut_type) {
@@ -278,23 +361,25 @@ pututxline(const struct utmpx *utx)
 		return NULL;
 
 	if (utx->ut_type == USER_PROCESS) {
+		memset(&ll, 0, sizeof(ll));
 		ll.ll_tv = utx->ut_tv;
-		strcpy(ll.ll_host, utx->ut_host);
-		strcpy(ll.ll_line, utx->ut_line);
+		ll.ll_ss = utx->ut_ss;
+		strlcpy(ll.ll_host, utx->ut_host, sizeof(ll.ll_host));
+		strlcpy(ll.ll_line, utx->ut_line, sizeof(ll.ll_line));
 		pw = getpwnam(utx->ut_name);
 		if (pw != NULL)
 			updlastlogx(_PATH_LASTLOGX, pw->pw_uid, &ll);
 	}
 
-	if (strcmp(_PATH_UTMPX, utfile) == 0)
+	if (strcmp(_PATH_UTMPX, utfile) == 0) {
 		if ((fp != NULL && readonly) || (fp == NULL && geteuid() != 0))
 			return utmp_update(utx);
+	}
 
-
-	(void)memcpy(&temp, utx, sizeof(temp));
+	memcpy(&temp, utx, sizeof(temp));
 
 	if (fp == NULL) {
-		(void)getutxent();
+		getutxent();
 		if (fp == NULL || readonly)
 			return NULL;
 	}
@@ -340,11 +425,11 @@ utmp_update(const struct utmpx *utx)
 
 	_DIAGASSERT(utx != NULL);
 
-	(void)strvisx(buf, (const char *)(const void *)utx, sizeof(*utx),
+	strvisx(buf, (const char *)(const void *)utx, sizeof(*utx),
 	    VIS_WHITE | VIS_NOLOCALE);
 	switch (pid = fork()) {
 	case 0:
-		(void)execl(_PATH_UTMP_UPDATE,
+		execl(_PATH_UTMP_UPDATE,
 		    strrchr(_PATH_UTMP_UPDATE, '/') + 1, buf, NULL);
 		_exit(1);
 		/*NOTREACHED*/
@@ -357,7 +442,6 @@ utmp_update(const struct utmpx *utx)
 			return memcpy(&ut, utx, sizeof(ut));
 		return NULL;
 	}
-
 }
 
 /*
@@ -366,7 +450,7 @@ utmp_update(const struct utmpx *utx)
 void
 updwtmpx(const char *file, const struct utmpx *utx)
 {
-	(void)_updwtmpx(file, utx);
+	_updwtmpx(file, utx);
 }
 
 int
@@ -380,18 +464,19 @@ _updwtmpx(const char *file, const struct utmpx *utx)
 	_DIAGASSERT(utx != NULL);
 
 	fd = _open(file, O_WRONLY|O_APPEND|O_SHLOCK|O_CLOEXEC);
-
 	if (fd == -1) {
-		if ((fd = _open(file, O_CREAT|O_WRONLY|O_EXLOCK|O_CLOEXEC, 0644)) == -1)
+		fd = _open(file, O_CREAT|O_WRONLY|O_EXLOCK|O_CLOEXEC, 0644);
+		if (fd == -1)
 			goto fail;
 	}
+
 	if (_fstat(fd, &st) == -1)
 		goto failclose;
 	if (st.st_size == 0) {
 		/* new file, add signature record */
-		(void)memset(&ut, 0, sizeof(ut));
+		memset(&ut, 0, sizeof(ut));
 		ut.ut_type = SIGNATURE;
-		(void)memcpy(ut.ut_user, vers, sizeof(vers));
+		memcpy(ut.ut_user, vers, sizeof(vers));
 		if (_write(fd, &ut, sizeof(ut)) == -1)
 			goto failclose;
 	}
@@ -403,7 +488,7 @@ _updwtmpx(const char *file, const struct utmpx *utx)
 
 failclose:
 	saved_errno = errno;
-	(void) _close(fd);
+	_close(fd);
 	errno = saved_errno;
 fail:
 	return -1;
@@ -417,7 +502,6 @@ utmpxname(const char *fname)
 	_DIAGASSERT(fname != NULL);
 
 	len = strlen(fname);
-
 	if (len >= sizeof(utfile))
 		return 0;
 
@@ -425,7 +509,8 @@ utmpxname(const char *fname)
 	if (fname[len - 1] != 'x')
 		return 0;
 
-	(void)strlcpy(utfile, fname, sizeof(utfile));
+	strlcpy(utfile, fname, sizeof(utfile));
+	dbtype = UTX_DB_UTMPX;
 	endutxent();
 	return 1;
 }
@@ -453,7 +538,6 @@ getlastlogx(const char *fname, uid_t uid, struct lastlogx *ll)
 	_DIAGASSERT(ll != NULL);
 
 	db = dbopen(fname, O_RDONLY|O_SHLOCK|O_CLOEXEC, 0, DB_HASH, NULL);
-
 	if (db == NULL)
 		return NULL;
 
@@ -468,11 +552,12 @@ getlastlogx(const char *fname, uid_t uid, struct lastlogx *ll)
 		goto error;
 	}
 
-	if (ll == NULL)
+	if (ll == NULL) {
 		if ((ll = malloc(sizeof(*ll))) == NULL)
 			goto done;
+	}
 
-	(void)memcpy(ll, data.data, sizeof(*ll));
+	memcpy(ll, data.data, sizeof(*ll));
 	goto done;
 error:
 	ll = NULL;
@@ -491,8 +576,8 @@ updlastlogx(const char *fname, uid_t uid, struct lastlogx *ll)
 	_DIAGASSERT(fname != NULL);
 	_DIAGASSERT(ll != NULL);
 
-	db = dbopen(fname, O_RDWR|O_CREAT|O_EXLOCK|O_CLOEXEC, 0644, DB_HASH, NULL);
-
+	db = dbopen(fname, O_RDWR|O_CREAT|O_EXLOCK|O_CLOEXEC, 0644,
+	    DB_HASH, NULL);
 	if (db == NULL)
 		return -1;
 

@@ -316,6 +316,13 @@ ext2_check_sb_compat(struct ext2fs *es, struct cdev *dev, int ronly)
 			printf("\n");
 			return (1);
 		}
+		if (!ronly && (le32toh(es->e2fs_features_incompat) &
+		    EXT2F_INCOMPAT_EXTENTS)) {
+			printf("WARNING: R/W mount of %s denied: write support "
+			    "for the extents feature is not implemented\n",
+			    devtoname(dev));
+			return (1);
+		}
 		mask = le32toh(es->e2fs_features_rocompat) & ~EXT2F_ROCOMPAT_SUPP;
 		if (!ronly && mask) {
 			printf("WARNING: R/W mount of %s denied due to "
@@ -811,7 +818,8 @@ ext2_reload(struct mount *mp)
 		return (error);
 	}
 	es = (struct ext2fs *)bp->b_data;
-	if (ext2_check_sb_compat(es, devvp->v_rdev, 0) != 0) {
+	if (ext2_check_sb_compat(es, devvp->v_rdev,
+	    (mp->mnt_flag & MNT_RDONLY) != 0) != 0) {
 		brelse(bp);
 		return (EIO);		/* XXX needs translation */
 	}
@@ -1075,9 +1083,19 @@ ext2_unmount(struct mount *mp, int mntflags)
 static int
 ext2_flushfiles(struct mount *mp, int flags)
 {
+	struct ext2mount *ump;
 	int error;
 
 	error = vflush(mp, 0, flags);
+	if (error)
+		return (error);
+
+	ump = VFSTOEXT2(mp);
+	if (ump->um_e2fs->e2fs_ronly == 0) {
+		vn_lock(ump->um_devvp, LK_EXCLUSIVE | LK_RETRY);
+		error = VOP_FSYNC(ump->um_devvp, MNT_WAIT, 0);
+		vn_unlock(ump->um_devvp);
+	}
 	return (error);
 }
 
@@ -1414,15 +1432,6 @@ restart:
 	 */
 	vref(ip->i_devvp);
 	/*
-	 * Set up a generation number for this inode if it does not
-	 * already have one. This should only happen on old filesystems.
-	 */
-	if (ip->i_gen == 0) {
-		ip->i_gen = krandom() / 2 + 1;
-		if ((vp->v_mount->mnt_flag & MNT_RDONLY) == 0)
-			ip->i_flag |= IN_MODIFIED;
-	}
-	/*
 	 * Return the locked and refd vnode.
 	 */
 	vx_downgrade(vp);	/* downgrade VX lock to VN lock */
@@ -1482,6 +1491,8 @@ ext2_vptofh(struct vnode *vp, struct fid *fhp)
 {
 	struct inode *ip;
 	struct ufid *ufhp;
+	_Static_assert(sizeof(struct ufid) <= sizeof(struct fid),
+		"struct ufid cannot be larger than struct fid");
 
 	ip = VTOI(vp);
 	ufhp = (struct ufid *)fhp;

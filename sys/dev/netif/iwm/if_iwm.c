@@ -399,6 +399,7 @@ static int	iwm_is_valid_ether_addr(uint8_t *);
 static void	iwm_preinit(void *);
 static int	iwm_detach_local(struct iwm_softc *sc, int);
 static void	iwm_init_task(void *);
+static void	iwm_restart_task(void *, int);
 static void	iwm_radiotap_attach(struct iwm_softc *);
 static struct ieee80211vap *
 		iwm_vap_create(struct ieee80211com *,
@@ -998,7 +999,7 @@ iwm_alloc_rx_ring(struct iwm_softc *sc, struct iwm_rx_ring *ring)
 #if defined(__DragonFly__)
 	error = bus_dma_tag_create(sc->sc_dmat, PAGE_SIZE,
 				   0,
-				   BUS_SPACE_MAXADDR_32BIT,
+				   0xfffffffff,
 				   BUS_SPACE_MAXADDR,
 				   IWM_RBUF_SIZE, 1, IWM_RBUF_SIZE,
 				   BUS_DMA_NOWAIT, &ring->data_dmat);
@@ -1149,7 +1150,7 @@ iwm_alloc_tx_ring(struct iwm_softc *sc, struct iwm_tx_ring *ring, int qid)
 #if defined(__DragonFly__)
 	error = bus_dma_tag_create(sc->sc_dmat, PAGE_SIZE,
 				   0,
-				   BUS_SPACE_MAXADDR_32BIT,
+				   0xfffffffff,
 				   BUS_SPACE_MAXADDR,
 				   maxsize, nsegments, maxsize,
 				   BUS_DMA_NOWAIT, &ring->data_dmat);
@@ -3343,6 +3344,13 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, struct mbuf *m, uint32_t offset,
 	phy_info = le16toh(desc->phy_info);
 	rate_n_flags = desc->v1.rate_n_flags;
 
+	/* replenish ring for the buffer we're going to feed to the sharks */
+	if (!stolen && iwm_rx_addbuf(sc, IWM_RBUF_SIZE, sc->rxq.cur) != 0) {
+		device_printf(sc->sc_dev, "%s: unable to add more buffers\n",
+		    __func__);
+		return false;
+	}
+
 	wh = mtodo(m, sizeof(*desc));
 	m->m_data = pkt->data + sizeof(*desc);
 	m->m_pkthdr.len = m->m_len = len;
@@ -3359,13 +3367,6 @@ iwm_rx_mpdu_mq(struct iwm_softc *sc, struct mbuf *m, uint32_t offset,
 	/* Map it to relative value */
 	rssi = iwm_rxmq_get_signal_strength(sc, desc);
 	rssi = rssi - sc->sc_noise;
-
-	/* replenish ring for the buffer we're going to feed to the sharks */
-	if (!stolen && iwm_rx_addbuf(sc, IWM_RBUF_SIZE, sc->rxq.cur) != 0) {
-		device_printf(sc->sc_dev, "%s: unable to add more buffers\n",
-		    __func__);
-		return false;
-	}
 
 	IWM_DPRINTF(sc, IWM_DEBUG_RECV,
 	    "%s: rssi=%d, noise=%d\n", __func__, rssi, sc->sc_noise);
@@ -5708,6 +5709,7 @@ iwm_notif_intr(struct iwm_softc *sc)
 	}
 
 	hw = le16toh(sc->rxq.stat->closed_rb_num) & 0xfff;
+	hw &= (count - 1);
 
 	/*
 	 * Process responses
@@ -5832,7 +5834,7 @@ iwm_intr(void *arg)
 		device_printf(sc->sc_dev, "%s: controller panicked, iv_state = %d; "
 		    "restarting\n", __func__, vap->iv_state);
 
-		ieee80211_restart_all(ic);
+		taskqueue_enqueue(sc->sc_tq, &sc->init_task);
 		return;
 	}
 
@@ -6083,6 +6085,7 @@ iwm_attach(device_t dev)
 	callout_init_lk(&sc->sc_led_blink_to, &sc->sc_lk);
 	TASK_INIT(&sc->sc_es_task, 0, iwm_endscan_cb, sc);
 	TASK_INIT(&sc->sc_rftoggle_task, 0, iwm_rftoggle_task, sc);
+	TASK_INIT(&sc->init_task, 0, iwm_restart_task, sc);
 
 	sc->sc_tq = taskqueue_create("iwm_taskq", M_WAITOK,
 	    taskqueue_thread_enqueue, &sc->sc_tq);
@@ -6581,6 +6584,35 @@ iwm_scan_curchan(struct ieee80211_scan_state *ss, unsigned long maxdwell)
 static void
 iwm_scan_mindwell(struct ieee80211_scan_state *ss)
 {
+}
+
+static void
+iwm_restart_task(void *arg, int npending __unused)
+{
+	struct iwm_softc *sc = arg;
+	struct ieee80211com *ic = &sc->sc_ic;
+	struct ieee80211vap *vap;
+	int rescan = 0;
+
+	IWM_LOCK(sc);
+	while (sc->sc_flags & IWM_FLAG_BUSY)
+		lksleep(&sc->sc_flags, &sc->sc_lk, 0, "iwmpwr", 0);
+	sc->sc_flags |= IWM_FLAG_BUSY;
+	iwm_stop(sc);
+	if (ic->ic_nrunning > 0) {
+		iwm_init(sc);
+		if (sc->sc_flags & IWM_FLAG_HW_INITED)
+			rescan = 1;
+	}
+	sc->sc_flags &= ~IWM_FLAG_BUSY;
+	wakeup(&sc->sc_flags);
+	IWM_UNLOCK(sc);
+
+	if (!rescan)
+		return;
+
+	TAILQ_FOREACH(vap, &ic->ic_vaps, iv_next)
+		ieee80211_new_state(vap, IEEE80211_S_SCAN, 0);
 }
 
 void

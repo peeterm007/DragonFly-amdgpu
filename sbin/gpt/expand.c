@@ -27,6 +27,7 @@
 #include <sys/types.h>
 
 #include <err.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,7 +36,7 @@
 
 #include "gpt.h"
 
-static void expand(int fd);
+static void expand(int fd, bool extend_last);
 
 static void
 usage_expand(void)
@@ -48,9 +49,13 @@ int
 cmd_expand(int argc, char *argv[])
 {
 	int ch, fd;
+	bool extend_last = true;
 
-	while ((ch = getopt(argc, argv, "h")) != -1) {
+	while ((ch = getopt(argc, argv, "nh")) != -1) {
 		switch(ch) {
+		case 'n':
+			extend_last = false;
+			break;
 		case 'h':
 		default:
 			usage_expand();
@@ -67,7 +72,7 @@ cmd_expand(int argc, char *argv[])
 			continue;
 		}
 
-		expand(fd);
+		expand(fd, extend_last);
 
 		gpt_close(fd);
 	}
@@ -76,7 +81,7 @@ cmd_expand(int argc, char *argv[])
 }
 
 static void
-expand(int fd)
+expand(int fd, bool extend_last)
 {
 	map_t *pmbr;
 	map_t *gpt, *tpg;
@@ -146,7 +151,7 @@ expand(int fd)
 	/*
 	 * Expand the last partition.
 	 */
-	if (last_ent != NULL) {
+	if (extend_last && last_ent != NULL) {
 		off_t new_size, new_end;
 
 		new_size = last - blocks - le64toh(last_ent->ent_lba_start);
@@ -170,7 +175,7 @@ expand(int fd)
 			      (uintmax_t)new_end);
 			return;
 		}
-	} else {
+	} else if (extend_last) {
 		printf("%s: no partition to expand\n", device_name);
 	}
 
@@ -186,31 +191,52 @@ expand(int fd)
 		       delta > 0 ? (uintmax_t)delta : (uintmax_t)-delta);
 		hdr->hdr_lba_alt = htole64(last);
 	}
+	hdr->hdr_lba_end = htole64(last - blocks - 1LL);
 	hdr->hdr_crc_table = htole32(crc32(tbl->map_data,
 	    le32toh(hdr->hdr_entries) * le32toh(hdr->hdr_entsz)));
 	hdr->hdr_crc_self = 0;
 	hdr->hdr_crc_self = htole32(crc32(hdr, le32toh(hdr->hdr_size)));
 
 	/*
-	 * Update or create the secondary GPT table.
+	 * Recreate the secondary GPT header and table at the new end
+	 * of the device.
+	 *
+	 * NOTE! Directly modify the 'map_start' to move the existing secondary
+	 *	 GPT header and table to the correct position. It's a hack as
+	 *	 there is no map_delete().
 	 */
 	tpg = map_find(MAP_TYPE_GPT_SEC_HDR);
 	lbt = map_find(MAP_TYPE_GPT_SEC_TBL);
 	if (tpg == NULL) {
-		warnx("%s: no secondary GPT header; creating\n", device_name);
+		warnx("%s: no secondary GPT header; creating", device_name);
 		tpg = map_add(last, 1LL, MAP_TYPE_GPT_SEC_HDR,
 			      calloc(1, secsz));
+		if (tpg == NULL) {
+			warnx("%s: error: cannot create secondary GPT header",
+			      device_name);
+			return;
+		}
 		memcpy(tpg->map_data, gpt->map_data, secsz);
 	}
 	if (lbt == NULL) {
-		warnx("%s: no secondary GPT table; creating\n", device_name);
+		warnx("%s: no secondary GPT table; creating", device_name);
 		lbt = map_add(last - blocks, blocks, MAP_TYPE_GPT_SEC_TBL,
 			      tbl->map_data);
+		if (lbt == NULL) {
+			warnx("%s: error: cannot create secondary GPT table",
+			      device_name);
+			return;
+		}
 	}
+	/* Hack: directly modify map_start to ensure the correct position */
+	tpg->map_start = last;
+	lbt->map_start = last - blocks;
+
 	hdr = tpg->map_data;
 	hdr->hdr_lba_self = htole64(tpg->map_start);
 	hdr->hdr_lba_table = htole64(lbt->map_start);
 	hdr->hdr_lba_alt = htole64(gpt->map_start);
+	hdr->hdr_lba_end = htole64(last - blocks - 1LL);
 	hdr->hdr_crc_table = htole32(crc32(lbt->map_data,
 	    le32toh(hdr->hdr_entries) * le32toh(hdr->hdr_entsz)));
 	hdr->hdr_crc_self = 0;

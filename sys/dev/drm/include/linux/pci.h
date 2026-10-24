@@ -44,6 +44,7 @@
 #include <linux/pci_ids.h>
 #include <linux/pci_regs.h>
 
+#include <sys/param.h>
 #include <sys/pciio.h>
 #include <sys/rman.h>
 #include <bus/pci/pcivar.h>
@@ -217,13 +218,19 @@ pci_dev_put(struct pci_dev *dev)
 static inline int
 pci_set_dma_mask(struct pci_dev *dev, u64 mask)
 {
-	return -EIO;
+	if (mask < 0xFFFFFFFFULL || ptoa(Maxmem) > mask)
+		return -EIO;
+
+	return 0;
 }
 
 static inline int
 pci_set_consistent_dma_mask(struct pci_dev *dev, u64 mask)
 {
-	return -EIO;
+	if (mask < 0xFFFFFFFFULL)
+		return -EIO;
+
+	return 0;
 }
 
 typedef int pci_power_t;
@@ -315,7 +322,7 @@ static inline void __iomem *pci_iomap(struct pci_dev *dev, int bar, unsigned lon
 static inline int
 pci_bus_read_config_byte(struct pci_bus *bus, unsigned int devfn, int where, u8 *val)
 {
-	const struct pci_dev *pdev = container_of(&bus, struct pci_dev, bus);
+	const struct pci_dev *pdev = bus->self;
 
 	*val = (u8)pci_read_config(pdev->dev.bsddev, where, 1);
 	return 0;
@@ -324,7 +331,7 @@ pci_bus_read_config_byte(struct pci_bus *bus, unsigned int devfn, int where, u8 
 static inline int
 pci_bus_read_config_word(struct pci_bus *bus, unsigned int devfn, int where, u16 *val)
 {
-	const struct pci_dev *pdev = container_of(&bus, struct pci_dev, bus);
+	const struct pci_dev *pdev = bus->self;
 
 	*val = (u16)pci_read_config(pdev->dev.bsddev, where, 2);
 	return 0;

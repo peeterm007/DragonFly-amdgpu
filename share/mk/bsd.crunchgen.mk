@@ -173,14 +173,19 @@ ${CONF}: Makefile
 .endif
 .endfor
 
-${OUTPUTS:[1]}: .META
-${OUTPUTS:[2..-1]}: .NOMETA
-${OUTPUTS}: ${CONF}
+# A cookie file that ${OUTPUTS} depend on to avoid executing the rules multiple
+# times under parallel make (-jN).
+CRUNCHGEN_COOKIE=	${PROG}.crunchgen_done
+CLEANFILES+=		${CRUNCHGEN_COOKIE}
+
+${OUTPUTS}: ${CRUNCHGEN_COOKIE}
+${CRUNCHGEN_COOKIE}: ${CONF}
 	MAKE="${MAKE}" ${CRUNCHENV} MAKEOBJDIRPREFIX=${CRUNCHOBJS} \
 	    ${CRUNCHGEN} -fq -m ${OUTMK} -c ${OUTC} ${CONF}
 	# Avoid redundantly calling 'make objs' which we've done by our
 	# own dependencies.
 	sed -i '' -e "/^${PROG}:/s/\$$[({]SUBMAKE_TARGETS[})]//" ${OUTMK}
+	touch ${.TARGET}
 
 # These 2 targets cannot use .MAKE since they depend on the generated
 # ${OUTMK} above.
@@ -211,6 +216,13 @@ ${__target}: ${__target}_crunchdir_${E}
 .endfor
 .endfor
 
+# Make "depend" for internal libraries before the programs.
+.for P in ${_CRUNCH_PROGS}
+.for L in ${CRUNCH_INTLIB_${P}}
+depend_crunchdir_${P}: depend_crunchdir_${L}
+.endfor
+.endfor
+
 # Build the required host programs if any.
 .for P in ${_CRUNCH_PROGS}
 .for HP in ${CRUNCH_HOSTPROGS_${P}}
@@ -219,7 +231,7 @@ ${__target}_crunchdir_${P}_${HP:T}: .PHONY .MAKE
 	(cd ${HP} && \
 	    ${CRUNCHENV} MAKEOBJDIRPREFIX=${CANONICALOBJDIR} ${MAKE} \
 		DIRPRFX=${DIRPRFX}${P}/${HP:T}/ ${CRUNCH_BUILDOPTS} \
-		${__target:C/clean/clean cleandepend/})
+		${__target:S/clean/clean cleandepend/})
 .endfor
 clean: clean_crunchdir_${P}_${HP:T}
 depend_crunchdir_${P}: all_crunchdir_${P}_${HP:T}
